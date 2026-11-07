@@ -258,12 +258,19 @@ def bgp_info(ip: str) -> dict:
     info = {"prefix": net.get("prefix") or None, "origins": [int(a) for a in net.get("asns") or []]}
     if not info["prefix"]:
         return info
-    vis = http_json(RIPE.format("routing-status", f"resource={info['prefix']}"))["data"]["visibility"]["v4"]
-    info["visibility"] = [vis["ris_peers_seeing"], vis["total_ris_peers"]]
-    info["rpki"] = {
-        a: http_json(RIPE.format("rpki-validation", f"resource={a}&prefix={info['prefix']}"))["data"]["status"]
-        for a in info["origins"]
-    }
+    # RIPEstat calls fail on their own (routing-status answers 500 for some prefixes): keep what did arrive
+    try:
+        vis = http_json(RIPE.format("routing-status", f"resource={info['prefix']}"))["data"]["visibility"]["v4"]
+        info["visibility"] = [vis["ris_peers_seeing"], vis["total_ris_peers"]]
+    except (RuntimeError, OSError, KeyError) as e:
+        info["visibility_error"] = str(e)[:120]
+    try:
+        info["rpki"] = {
+            a: http_json(RIPE.format("rpki-validation", f"resource={a}&prefix={info['prefix']}"))["data"]["status"]
+            for a in info["origins"]
+        }
+    except (RuntimeError, OSError, KeyError) as e:
+        info["rpki_error"] = str(e)[:120]
     return info
 
 
@@ -673,15 +680,18 @@ def geo_text(geo: dict) -> str:
 def route_health(bgp: dict | None) -> str:
     if not bgp or not bgp["prefix"]:
         return "адрес не анонсируется в интернет"
-    seen, total = bgp.get("visibility") or (0, 0)
     states = set((bgp.get("rpki") or {}).values())
     if any(s.startswith("invalid") for s in states):
         sign = "⚠ не проходит проверку RPKI"
     elif states == {"valid"}:
         sign = "подписан (RPKI valid)"
+    elif "rpki_error" in bgp:
+        sign = "не удалось проверить в RPKI"
     else:
         sign = "без подписи RPKI (это не ошибка)"
-    return f"{bgp['prefix']}, её видят {seen} из {total} точек наблюдения RIPE RIS, маршрут {sign}"
+    vis = bgp.get("visibility")
+    seen = f"её видят {vis[0]} из {vis[1]} точек наблюдения RIPE RIS" if vis else "видимость проверить не удалось"
+    return f"{bgp['prefix']}, {seen}, маршрут {sign}"
 
 
 def print_check(p: Path, target_asn: int | None, names: dict[int, str], neighbours=frozenset(), mine=False) -> None:

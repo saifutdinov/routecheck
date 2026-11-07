@@ -1,5 +1,6 @@
 import pytest
 
+import routecheck
 from routecheck import (
     compare,
     diagnose,
@@ -272,3 +273,17 @@ def test_headline_ping_works_but_trace_too_short():
     # remote traces failing while local ping works is a real discrepancy, keep it visible
     remote = path("RU", [hop("7.7.7.7", 7), SILENT])
     assert headline([short, remote], 13335, {13335}, {}, local, 443)[0] == "fail"
+
+
+def test_bgp_info_keeps_prefix_when_one_ripestat_call_fails(monkeypatch):
+    def fake(url, *a, **kw):
+        if "network-info" in url:
+            return {"data": {"prefix": "66.249.64.0/20", "asns": ["15169"]}}
+        if "routing-status" in url:
+            raise RuntimeError("HTTP 500")
+        return {"data": {"status": "valid"}}
+
+    monkeypatch.setattr(routecheck, "http_json", fake)
+    info = routecheck.bgp_info("66.249.66.1")
+    assert info["prefix"] == "66.249.64.0/20" and info["rpki"] == {15169: "valid"}
+    assert "видимость проверить не удалось" in routecheck.route_health(info)

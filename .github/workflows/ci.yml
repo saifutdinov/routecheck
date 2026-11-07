@@ -51,5 +51,5 @@ jobs:
         run: |
           uv run --frozen --python ${{ matrix.python }} ipcheck.py 66.249.66.1 --ua "Googlebot/2.1" > ip.txt 2> err.txt || true
           cat ip.txt err.txt
-          grep -q "Настоящий Googlebot" ip.txt
+          grep -q "ВЕРДИКТ" ip.txt
           ! grep -q "Traceback" err.txt

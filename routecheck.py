@@ -260,16 +260,17 @@ def bgp_info(ip: str) -> dict:
         return info
     # RIPEstat calls fail on their own (routing-status answers 500 for some prefixes): keep what did arrive
     try:
-        vis = http_json(RIPE.format("routing-status", f"resource={info['prefix']}"))["data"]["visibility"]["v4"]
+        family = "v6" if ":" in info["prefix"] else "v4"
+        vis = http_json(RIPE.format("routing-status", f"resource={info['prefix']}"))["data"]["visibility"][family]
         info["visibility"] = [vis["ris_peers_seeing"], vis["total_ris_peers"]]
-    except (RuntimeError, OSError, KeyError) as e:
+    except (RuntimeError, OSError, KeyError, ValueError, TypeError) as e:
         info["visibility_error"] = str(e)[:120]
     try:
         info["rpki"] = {
             a: http_json(RIPE.format("rpki-validation", f"resource={a}&prefix={info['prefix']}"))["data"]["status"]
             for a in info["origins"]
         }
-    except (RuntimeError, OSError, KeyError) as e:
+    except (RuntimeError, OSError, KeyError, ValueError, TypeError) as e:
         info["rpki_error"] = str(e)[:120]
     return info
 
@@ -319,7 +320,7 @@ def geoip(ip: str) -> dict[str, list | str]:
             cc, city = parse(http_json(url.format(ip)))
             return [cc, city or ""] if cc and cc != "?" else "нет данных"
         except (OSError, RuntimeError, ValueError, KeyError, IndexError) as e:
-            return f"{type(e).__name__}: {e}"[:120]
+            return re.sub(r"token=[^&\s]+", "token=***", f"{type(e).__name__}: {e}")[:120]
 
     with cf.ThreadPoolExecutor() as ex:
         return dict(zip(sources, ex.map(one, sources.values()), strict=True))

@@ -17,6 +17,8 @@ import re
 import socket
 import ssl
 import sys
+import traceback
+import unicodedata
 import urllib.parse
 import urllib.request
 from collections import Counter
@@ -115,12 +117,16 @@ UA_CLAIMS = {
 }
 
 ATTACK_PATTERNS = {
-    "поиск секретов и бэкапов": r"/\.(env|git|aws|ssh|svn|htpasswd|ds_store)|wp-config|\.(sql|bak|old)\b|/backup",
+    "поиск секретов": r"/\.(env|git|aws|ssh|svn|htpasswd|ds_store)([/.?]|$)|wp-config|\.(sql|bak|old)(\?|$)",
+    "поиск бэкапов": r"/backups?(\.(zip|tar|gz|sql))?/?(\?|$)",
     "вход в WordPress": r"wp-login|xmlrpc\.php",
-    "поиск админок": r"phpmyadmin|/pma\b|/adminer|/manager/html|/actuator|/_profiler|/telescope",
+    "поиск админок": r"phpmyadmin|/pma(/|$)|/adminer(\.php|/|$)|/manager/html|/actuator(/|$)|/_profiler|/telescope/",
     "эксплойты": r"/cgi-bin/|vendor/phpunit|eval-stdin|/boaform|/hnap1|/gponform|/bin/sh|/etc/passwd|/proc/self|\.\./",
     "инъекции": r"union[\s+]+select|<script|sleep\(\d|' *or *1=1|\$\{jndi",
 }
+# real pages on many sites: they count only when the site answered that nothing is there
+SOFT_KINDS = {"вход в WordPress", "поиск бэкапов"}
+LOGIN_POSTS_LIMIT = 10  # successful-looking POSTs to a login form before it counts as password guessing
 
 # Spamhaus ZEN return codes, https://www.spamhaus.org/zen/
 ZEN_CODES = {
@@ -143,6 +149,16 @@ DNSBLS = {
 }
 DNSBL_WEIGHT = {"DroneBL": 2, "blocklist.de DNSBL": 2}  # the rest list spam senders, weaker for web attacks
 
+FEED_NAMES = {
+    "tor": "Tor",
+    "feodo": "Feodo Tracker",
+    "drop": "Spamhaus DROP",
+    "asndrop": "Spamhaus ASN-DROP",
+    "ipsum": "IPsum",
+    "cins": "CINS Army",
+    "et": "Emerging Threats",
+    "firehol": "FireHOL level 1",
+}
 FEEDS = {
     "tor": "https://check.torproject.org/torbulkexitlist",
     "ipsum": "https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt",
@@ -166,6 +182,8 @@ RISKY_PORTS = {
     9200: "Elasticsearch",
     27017: "MongoDB",
 }
+
+EXIT_ERROR = 3
 
 KIND_TEXT = {
     "crawler": "поисковый или SEO-робот",
@@ -194,30 +212,60 @@ def json_or_none(url: str) -> dict | None:
         raise
 
 
+def clean_ip(value: str) -> str | None:
+    """Canonical address, or None for anything else in a log's first column (hostnames, "-", scope ids)."""
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if getattr(addr, "scope_id", None):
+        return None
+    return str(getattr(addr, "ipv4_mapped", None) or addr)
+
+
 def parse_networks(text: str) -> list:
     nets = []
     for raw in text.splitlines():
-        line = raw.split("#")[0].split(";")[0].strip()
-        if line.startswith("{"):
-            line = json.loads(line).get("cidr", "")
-        if line:
-            nets.append(ipaddress.ip_network(line, strict=False))
+        try:
+            line = raw.strip()
+            if line.startswith("{"):
+                line = json.loads(line).get("cidr", "")
+            line = line.split("#")[0].split(";")[0].strip()
+            if line:
+                nets.append(ipaddress.ip_network(line, strict=False))
+        except ValueError:
+            continue  # one broken line must not cost the whole feed
+    if not nets:
+        raise ValueError("в списке нет ни одной записи")
     return nets
 
 
 def parse_ipsum(text: str) -> dict[str, int]:
     rows = (line.split() for line in text.splitlines() if line and not line.startswith("#"))
-    return {r[0]: int(r[1]) for r in rows if len(r) == 2}
+    found = {r[0]: int(r[1]) for r in rows if len(r) == 2 and r[1].isdigit()}
+    if not found:
+        raise ValueError("в списке нет ни одной записи")
+    return found
 
 
 def parse_asndrop(text: str) -> set[int]:
-    rows = (json.loads(line) for line in text.splitlines() if line.startswith("{"))
-    return {r["asn"] for r in rows if "asn" in r}
+    found = set()
+    for line in text.splitlines():
+        try:
+            found.add(json.loads(line)["asn"])
+        except (ValueError, KeyError, TypeError):
+            continue
+    if not found:
+        raise ValueError("в списке нет ни одной записи")
+    return found
 
 
 def parse_prefixes(d: dict) -> list:
     keys = ("ipv4Prefix", "ipv6Prefix")
-    return [ipaddress.ip_network(p[k], strict=False) for p in d.get("prefixes", []) for k in keys if k in p]
+    nets = [ipaddress.ip_network(p[k], strict=False) for p in d.get("prefixes", []) for k in keys if k in p]
+    if not nets:
+        raise ValueError("в списке нет ни одной записи")
+    return nets
 
 
 def in_nets(ip: str, nets: list) -> bool:
@@ -252,17 +300,27 @@ def load_lists() -> tuple[dict, dict, dict[str, str]]:
 # ---------- identity ----------
 
 
+def dns_absent(e: OSError) -> bool:
+    """True when DNS answered "no such name", False for timeouts and server failures."""
+    if isinstance(e, socket.herror):
+        return e.errno in (1, 4, 11001, 11004)  # HOST_NOT_FOUND, NO_DATA and their Winsock codes
+    if isinstance(e, socket.gaierror):
+        return e.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME))
+    return False
+
+
 def ptr_check(ip: str) -> dict:
     """Reverse DNS plus forward confirmation: anyone can write a PTR, only the domain owner the A record."""
     try:
         ptr = socket.gethostbyaddr(ip)[0].rstrip(".").lower()
-    except OSError:
-        return {"ptr": None, "confirmed": False}
+    except OSError as e:
+        return {"ptr": None, "confirmed": False, "failed": not dns_absent(e)}
     try:
         addrs = {a[4][0] for a in socket.getaddrinfo(ptr, None)}
-    except OSError:
-        addrs = set()
-    return {"ptr": ptr, "confirmed": ipaddress.ip_address(ip) in {ipaddress.ip_address(a) for a in addrs}}
+    except OSError as e:
+        return {"ptr": ptr, "confirmed": False, "failed": not dns_absent(e)}
+    confirmed = ipaddress.ip_address(ip) in {ipaddress.ip_address(a) for a in addrs}
+    return {"ptr": ptr, "confirmed": confirmed, "failed": False}
 
 
 def match_domain(ptr: str | None) -> tuple | None:
@@ -279,15 +337,28 @@ def ua_claim(ua: str | None) -> str | None:
     return next((op for rx, op in UA_CLAIMS.items() if ua and re.search(rx, ua, re.I)), None)
 
 
+def claims_of(ua: str | None, log: dict | None) -> set[str]:
+    """Every operator named by --ua or by any User-Agent of this address in the logs."""
+    uas = ([ua] if ua else []) + (list(log["uas"]) if log else [])
+    return {c for c in map(ua_claim, uas) if c}
+
+
+def unverifiable(op: str, f: dict) -> bool:
+    """Proof for this operator could not be fetched, so "not verified" does not mean "fake"."""
+    lists = {n for n, v in OFFICIAL_LISTS.items() if v[2] == op}
+    has_domain = any(v[2] == op for v in KNOWN_DOMAINS.values())
+    return bool(lists & f.get("failed_lists", set())) or (has_domain and f.get("dns_failed", False))
+
+
 def registered_domain(host: str) -> str:
     # ponytail: last two labels, wrong for co.uk-style suffixes; a public suffix list would fix it
     return ".".join(host.split(".")[-2:])
 
 
-def doh(name: str, rtype: str) -> list[str]:
+def doh(name: str, rtype: str, section: str = "Answer") -> list[str]:
     q = urllib.parse.urlencode({"name": name, "type": rtype})
     d = http_json(f"https://dns.google/resolve?{q}", timeout=10)
-    return [a["data"].rstrip(".") for a in d.get("Answer", []) + d.get("Authority", [])]
+    return [a["data"].rstrip(".") for a in d.get(section, [])]
 
 
 def domain_info(host: str) -> dict:
@@ -307,7 +378,7 @@ def reverse_zone_owner(ip: str) -> str | None:
     """SOA of the reverse zone: whoever really runs the block, even when whois names a reseller."""
     addr = ipaddress.ip_address(ip)
     zone = ".".join(addr.reverse_pointer.split(".")[1:]) if addr.version == 4 else addr.reverse_pointer
-    soa = doh(zone, "SOA")
+    soa = doh(zone, "SOA") or doh(zone, "SOA", "Authority")
     return soa[0].split()[0].rstrip(".") if soa else None
 
 
@@ -344,18 +415,18 @@ def reverse_ip(ip: str) -> list[str]:
 # ---------- reputation ----------
 
 
-def dnsbl(ip: str) -> dict[str, list[str]]:
-    """Zone name -> return codes. IPv4 only; Spamhaus answers 127.255.255.x to blocked public resolvers."""
+def dnsbl(ip: str) -> dict[str, list[str] | None]:
+    """Zone name -> return codes, None when DNS did not answer. IPv4 only."""
     addr = ipaddress.ip_address(ip)
     if addr.version != 4:
         return {}
     rev = ".".join(reversed(ip.split(".")))
 
-    def one(zone: str) -> tuple[str, list[str]]:
+    def one(zone: str) -> tuple[str, list[str] | None]:
         try:
             return DNSBLS[zone], sorted({a[4][0] for a in socket.getaddrinfo(f"{rev}.{zone}", None, socket.AF_INET)})
-        except OSError:
-            return DNSBLS[zone], []
+        except OSError as e:
+            return DNSBLS[zone], [] if dns_absent(e) else None
 
     with cf.ThreadPoolExecutor(len(DNSBLS)) as ex:
         return dict(ex.map(one, DNSBLS))
@@ -363,11 +434,21 @@ def dnsbl(ip: str) -> dict[str, list[str]]:
 
 def blocklist_de(ip: str) -> dict:
     m = re.search(r"attacks: (\d+).*?reports: (\d+)", http_text(f"https://api.blocklist.de/api.php?ip={ip}"), re.S)
-    return {"attacks": int(m[1]), "reports": int(m[2])} if m else {"attacks": 0, "reports": 0}
+    if not m:
+        raise ValueError("неожиданный ответ")
+    return {"attacks": int(m[1]), "reports": int(m[2])}
+
+
+def stopforumspam(ip: str) -> dict:
+    d = http_json(f"https://api.stopforumspam.org/api?ip={ip}&json")
+    if d.get("success") != 1:
+        raise ValueError(str(d.get("error", "неожиданный ответ")))
+    return d
 
 
 def otx(ip: str) -> int:
-    d = http_json(f"https://otx.alienvault.com/api/v1/indicators/IPv4/{ip}/general", timeout=25)
+    family = "IPv6" if ":" in ip else "IPv4"
+    d = http_json(f"https://otx.alienvault.com/api/v1/indicators/{family}/{ip}/general", timeout=25)
     return d.get("pulse_info", {}).get("count", 0)
 
 
@@ -379,15 +460,15 @@ def abuseipdb(ip: str, key: str) -> dict:
 
 
 def feed_hits(ip: str, asn: int | None, feeds: dict) -> dict:
+    """Hit per feed; None means the feed did not load, which is not the same as clean."""
+
+    def net(name: str) -> bool | None:
+        return in_nets(ip, feeds[name]) if name in feeds else None
+
     return {
-        "tor": "tor" in feeds and in_nets(ip, feeds["tor"]),
-        "ipsum": feeds.get("ipsum", {}).get(ip, 0),
-        "firehol": "firehol" in feeds and in_nets(ip, feeds["firehol"]),
-        "drop": "drop" in feeds and in_nets(ip, feeds["drop"]),
-        "asndrop": asn in feeds.get("asndrop", set()),
-        "cins": "cins" in feeds and in_nets(ip, feeds["cins"]),
-        "et": "et" in feeds and in_nets(ip, feeds["et"]),
-        "feodo": "feodo" in feeds and in_nets(ip, feeds["feodo"]),
+        **{name: net(name) for name in ("tor", "firehol", "drop", "cins", "et", "feodo")},
+        "ipsum": feeds["ipsum"].get(ip, 0) if "ipsum" in feeds else None,
+        "asndrop": asn in feeds["asndrop"] if "asndrop" in feeds else None,
     }
 
 
@@ -434,20 +515,29 @@ def scan(ip: str) -> list[dict]:
 
 # ---------- server logs ----------
 
-LOG_LINE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(?:(\S+) )?(\S*)[^"]*" (\d{3}) \S+(?: "[^"]*" "([^"]*)")?')
+QUOTED = r'"((?:[^"\\]|\\.)*)"'  # Apache writes a quote inside a field as \"
+LOG_LINE = re.compile(rf"^(\S+) \S+ .*? \[([^\]]+)\] {QUOTED} (\d{{3}}) \S+(?: {QUOTED} {QUOTED})?")
 
 
 def parse_log_line(line: str) -> dict | None:
     m = LOG_LINE.match(line)
     if not m:
         return None
-    ip, when, method, path, status, ua = m.groups()
-    return {"ip": ip, "when": when, "method": method or "", "path": path, "status": int(status), "ua": ua or ""}
+    ip, when, request, status, _, ua = m.groups()
+    parts = request.split()
+    if len(parts) >= 2 and parts[-1].startswith("HTTP/"):
+        method, path = parts[0], " ".join(parts[1:-1])
+    elif len(parts) >= 2:
+        method, path = parts[0], parts[1]
+    else:
+        method, path = "", request
+    return {"ip": ip, "when": when, "method": method, "path": path, "status": int(status), "ua": ua or ""}
 
 
-def attack_kind(path: str) -> str | None:
+def attack_kind(path: str, status: int = 404) -> str | None:
     decoded = urllib.parse.unquote_plus(path).lower()
-    return next((label for label, rx in ATTACK_PATTERNS.items() if re.search(rx, decoded)), None)
+    kind = next((label for label, rx in ATTACK_PATTERNS.items() if re.search(rx, decoded)), None)
+    return None if kind in SOFT_KINDS and status < 400 else kind
 
 
 def new_stats() -> dict:
@@ -461,6 +551,7 @@ def new_stats() -> dict:
         "attacks": Counter(),
         "attack_paths": Counter(),
         "minutes": Counter(),
+        "login_posts": 0,
         "robots": False,
     }
 
@@ -474,9 +565,14 @@ def add_request(s: dict, r: dict) -> None:
     s["uas"][r["ua"]] += 1
     s["minutes"][r["when"][:17]] += 1  # 07/Nov/2026:18:21
     s["robots"] = s["robots"] or r["path"].startswith("/robots.txt")
-    if kind := attack_kind(r["path"]):
+    if kind := attack_kind(r["path"], r["status"]):
         s["attacks"][kind] += 1
         s["attack_paths"][r["path"]] += 1
+    elif r["method"] == "POST" and re.search(ATTACK_PATTERNS["вход в WordPress"], r["path"], re.I):
+        s["login_posts"] += 1
+        if s["login_posts"] >= LOGIN_POSTS_LIMIT:
+            s["attacks"]["подбор пароля"] = s["login_posts"]
+            s["attack_paths"][r["path"]] += 1
 
 
 def read_logs(paths: list[str]) -> tuple[dict[str, dict], int]:
@@ -487,8 +583,10 @@ def read_logs(paths: list[str]) -> tuple[dict[str, dict], int]:
         opener = gzip.open if path.endswith(".gz") else open
         with opener(path, "rt", encoding="utf-8", errors="replace") as f:
             for line in f:
-                if r := parse_log_line(line):
-                    add_request(stats.setdefault(r["ip"], new_stats()), r)
+                r = parse_log_line(line)
+                ip = clean_ip(r["ip"]) if r else None
+                if ip:
+                    add_request(stats.setdefault(ip, new_stats()), r)
                 else:
                     skipped += 1
     return stats, skipped
@@ -509,17 +607,21 @@ def greynoise_signal(g: dict | None) -> dict:
     who = f" ({name})" if name else ""
     if g.get("classification") == "malicious":
         return signal("GreyNoise", "bad", f"вредоносный: атакует датчики по всему интернету{who}", 3)
-    if g.get("classification") == "benign":
-        return signal("GreyNoise", "ok", f"безопасный, известный сервис{who}")
     if g.get("riot"):
         return signal("GreyNoise", "ok", f"обычный сервис компании{who}")
+    if g.get("classification") == "benign":
+        return signal("GreyNoise", "ok", f"безопасный, известный сервис{who}")
     return signal("GreyNoise", "bad", f"сканирует интернет, намерения неясны{who}", 1)
 
 
-def dnsbl_signals(hits: dict[str, list[str]]) -> list[dict]:
+def dnsbl_signals(hits: dict[str, list[str] | None]) -> list[dict]:
     out = []
     for name, codes in hits.items():
-        if any(c.startswith("127.255.255.") for c in codes):
+        if codes is None:
+            out.append(signal(name, "err", "DNS не ответил"))
+        elif any(not c.startswith("127.") for c in codes):
+            out.append(signal(name, "err", "странный ответ: похоже, ваш DNS подменяет несуществующие имена"))
+        elif any(c.startswith("127.255.255.") for c in codes):
             out.append(signal(name, "err", "отказал вашему DNS-серверу: нужен свой резолвер, а не публичный"))
         elif not codes:
             out.append(signal(name, "ok", "не найден"))
@@ -589,6 +691,12 @@ def signals(f: dict) -> list[dict]:
         s += dnsbl_signals(f.get("dnsbl") or {})
 
     h = f["feeds"]
+    if ":" in f["ip"]:
+        s.append(signal("Списки угроз", "info", "почти все только для IPv4: для этого адреса проверка неполная"))
+    else:
+        for key, src in FEED_NAMES.items():
+            if h[key] is None:
+                s.append(signal(src, "err", "список не загрузился"))
     if h["feodo"]:
         s.append(signal("Feodo Tracker", "bad", "управляющий сервер ботнета", 4))
     if h["drop"]:
@@ -597,7 +705,7 @@ def signals(f: dict) -> list[dict]:
         s.append(signal("Spamhaus ASN-DROP", "bad", "вся автономная система в чёрном списке", 3))
     if h["ipsum"]:
         s.append(signal("IPsum", "bad", f"чёрных списков с этим адресом: {h['ipsum']}", 3 if h["ipsum"] >= 3 else 1))
-    else:
+    elif h["ipsum"] == 0 and ":" not in f["ip"]:
         s.append(signal("IPsum", "ok", "ни в одном из агрегируемых чёрных списков"))
     if h["cins"]:
         s.append(signal("CINS Army", "bad", "замечен в атаках на датчики", 2))
@@ -608,13 +716,14 @@ def signals(f: dict) -> list[dict]:
     if h["tor"]:
         s.append(signal("Tor", "info", "выходной узел Tor: за ним могут быть разные люди"))
 
-    flags = f.get("flags") or {}
-    if flags.get("proxy"):
-        s.append(signal("ip-api", "bad", "адрес работает как прокси или VPN", 1))
-    if flags.get("mobile"):
-        s.append(signal("ip-api", "info", "мобильный оператор: адрес делят многие абоненты"))
-    elif flags.get("hosting") and not f["verified"]:
-        s.append(signal("ip-api", "bad", "сервер в дата-центре, а не компьютер обычного посетителя", 1))
+    if not failed("flags", "ip-api"):
+        flags = f.get("flags") or {}
+        if flags.get("proxy"):
+            s.append(signal("ip-api", "bad", "адрес работает как прокси или VPN", 1))
+        if flags.get("mobile"):
+            s.append(signal("ip-api", "info", "мобильный оператор: адрес делят многие абоненты"))
+        elif flags.get("hosting") and not f["verified"]:
+            s.append(signal("ip-api", "bad", "сервер в дата-центре, а не компьютер обычного посетителя", 1))
 
     for p in f.get("scan") or []:
         if p["port"] in PROXY_PORTS:
@@ -646,62 +755,60 @@ def log_signals(log: dict | None) -> list[dict]:
     return out
 
 
+def score(sigs: list[dict]) -> int:
+    """Attacker score; a source family counts once (blocklist.de answers through its API and its DNSBL)."""
+    best: dict[str, int] = {}
+    for x in sigs:
+        family = x["src"].split()[0]
+        best[family] = max(best.get(family, 0), x["weight"])
+    return sum(best.values())
+
+
 def judge(f: dict, sigs: list[dict]) -> dict:
-    """One verdict. Identity proof beats lists, because shared cloud addresses collect stale list entries."""
-    score = sum(x["weight"] for x in sigs)
-    verified, scanner, claim = f["verified"], f["scanner"], f["claim"]
+    """One verdict. Proven identity beats lists, which misfire on shared addresses; only your own logs beat it."""
+    total = score(sigs)
+
+    def verdict(key: str, status: str, title: str, confidence: str) -> dict:
+        return {"key": key, "status": status, "title": title, "confidence": confidence, "score": total}
+
+    verified, scanner, claims = f["verified"], f["scanner"], f["claims"]
     ops = {v[2] for v in verified}
-    high = "высокая"
-    if claim and claim not in ops:
-        return {
-            "key": "fake",
-            "status": "fail",
-            "title": f"Поддельный робот: представляется как {claim}, но адрес не принадлежит {claim}",
-            "confidence": high,
-            "score": score,
-        }
-    if verified:
-        name, kind, op = verified[0]
-        return {
-            "key": kind,
-            "status": "ok",
-            "title": f"Настоящий {name} ({op}): {KIND_TEXT[kind]}",
-            "confidence": high,
-            "score": score,
-        }
     log = f.get("log")
-    if f["feeds"]["tor"] and not (log and log["attacks"]):
-        # every list flags exit nodes for what their other users did, so only your own logs can convict this one
-        title = "Выходной узел Tor: кто за ним, узнать нельзя"
-        return {"key": "tor", "status": "warn", "title": title, "confidence": high, "score": score}
-    if score >= 5:
-        confidence = high if score >= 8 else "средняя"
-        return {
-            "key": "malicious",
-            "status": "fail",
-            "title": "Вредоносный бот",
-            "confidence": confidence,
-            "score": score,
-        }
+    attacked = bool(log and log["attacks"])
     g = f.get("greynoise") or {}
     gname = g.get("name") if g.get("name") not in (None, "unknown") else None
-    if scanner or (g.get("classification") == "benign" and gname):
+    high = "высокая"
+
+    if claims and not claims & ops:
+        names = ", ".join(sorted(claims))
+        if any(unverifiable(c, f) for c in claims):
+            title = f"Проверить не удалось: представляется как {names}, а источник подтверждения не ответил"
+            return verdict("unverified", "warn", title, "низкая")
+        return verdict(
+            "fake", "fail", f"Поддельный робот: представляется как {names}, но адрес ему не принадлежит", high
+        )
+    if verified:
+        name, kind, op = verified[0]
+        return verdict(kind, "ok", f"Настоящий {name} ({op}): {KIND_TEXT[kind]}", high)
+    tor = f["feeds"]["tor"]
+    if tor and not attacked:
+        # every list flags exit nodes for what their other users did, so only your own logs can convict this one
+        return verdict("tor", "warn", "Выходной узел Tor: кто за ним, узнать нельзя", high)
+    if g.get("riot") and not attacked:
+        return verdict("service", "ok", f"Обычный сервис компании {gname or ''}".strip(), "средняя")
+    if not attacked and (scanner or (g.get("classification") == "benign" and g.get("noise") and gname)):
         who = scanner[0] if scanner else gname
-        title = f"Исследовательский сканер {who}: обходит весь интернет, а не вас лично"
-        return {"key": "scanner", "status": "info", "title": title, "confidence": high, "score": score}
-    if g.get("riot"):
-        title = f"Обычный сервис компании {gname or ''}".strip()
-        return {"key": "service", "status": "ok", "title": title, "confidence": "средняя", "score": score}
-    if score >= 2:
-        return {
-            "key": "suspicious",
-            "status": "warn",
-            "title": "Подозрительный адрес",
-            "confidence": "средняя",
-            "score": score,
-        }
-    title = "Плохого не найдено, но и подтверждения личности нет"
-    return {"key": "unknown", "status": "info", "title": title, "confidence": "низкая", "score": score}
+        return verdict(
+            "scanner", "info", f"Исследовательский сканер {who}: обходит весь интернет, а не вас лично", high
+        )
+    if total >= 5:
+        if tor is None and not attacked:
+            title = "Подозрительный адрес: список Tor не загрузился, это может быть выходной узел"
+            return verdict("suspicious", "warn", title, "средняя")
+        return verdict("malicious", "fail", "Вредоносный бот", high if total >= 8 else "средняя")
+    if total >= 2:
+        return verdict("suspicious", "warn", "Подозрительный адрес", "средняя")
+    return verdict("unknown", "info", "Плохого не найдено, но и подтверждения личности нет", "низкая")
 
 
 def advice(v: dict, f: dict) -> list[str]:
@@ -739,6 +846,8 @@ def advice(v: dict, f: dict) -> list[str]:
         ]
     if key == "service":
         return ["Блокировать, скорее всего, не нужно: сверьте запросы в логах."]
+    if key == "unverified":
+        return ["Не блокируйте сразу: настоящий робот мог попасть сюда из-за сбоя проверки. Повторите её позже."]
     return [
         "Отсутствие в чёрных списках не доказывает безопасность: боты работают и с чистых адресов.",
         "Решает поведение: запустите с --log /var/log/nginx/access.log или укажите --ua.",
@@ -748,7 +857,8 @@ def advice(v: dict, f: dict) -> list[str]:
 # ---------- collection ----------
 
 
-def collect(ip: str, feeds: dict, official: dict, ua: str | None, log: dict | None, active: bool) -> dict:
+def collect(ip: str, lists: tuple, ua: str | None, log: dict | None, active: bool) -> dict:
+    feeds, official, list_errors = lists
     tasks = {
         "ptr": lambda: ptr_check(ip),
         "bgp": lambda: bgp_info(ip),
@@ -758,7 +868,7 @@ def collect(ip: str, feeds: dict, official: dict, ua: str | None, log: dict | No
         "internetdb": lambda: json_or_none(f"https://internetdb.shodan.io/{ip}"),
         "flags": lambda: http_json(f"http://ip-api.com/json/{ip}?fields=proxy,hosting,mobile"),
         "company": lambda: http_json(f"https://api.ipapi.is/?q={ip}"),
-        "sfs": lambda: http_json(f"https://api.stopforumspam.org/api?ip={ip}&json"),
+        "sfs": lambda: stopforumspam(ip),
         "blocklist_de": lambda: blocklist_de(ip),
         "otx": lambda: otx(ip),
         "dnsbl": lambda: dnsbl(ip),
@@ -770,7 +880,7 @@ def collect(ip: str, feeds: dict, official: dict, ua: str | None, log: dict | No
         tasks["abuseipdb"] = lambda: abuseipdb(ip, key)
     if active:
         tasks["scan"] = lambda: scan(ip)
-    f: dict = {"ip": ip, "ua": ua, "log": log, "errors": {}}
+    f: dict = {"ip": ip, "ua": ua, "log": log, "errors": dict(list_errors)}
 
     def run(jobs: dict) -> None:
         with cf.ThreadPoolExecutor(len(jobs)) as ex:
@@ -783,7 +893,9 @@ def collect(ip: str, feeds: dict, official: dict, ua: str | None, log: dict | No
 
     run(tasks)
     origins = (f.get("bgp") or {}).get("origins") or []
-    f["asn"] = origins[0] if origins else ip_owners([ip]).get(ip)
+    if not origins:
+        run({"owner": lambda: ip_owners([ip])})
+    f["asn"] = origins[0] if origins else (f.get("owner") or {}).get(ip)
     ptr = (f.get("ptr") or {}).get("ptr")
     second = {}
     if f["asn"]:
@@ -800,9 +912,9 @@ def collect(ip: str, feeds: dict, official: dict, ua: str | None, log: dict | No
     both = found + ([domain] if domain and domain[1] != "scanner" else [])
     f["verified"] = list({v[2]: v for v in reversed(both)}.values())[::-1]  # one line per operator
     f["scanner"] = [domain[0]] if domain and domain[1] == "scanner" else []
-    # the most frequent crawler claim in the log counts as well as an explicit --ua
-    uas = [ua] if ua else [u for u, _ in log["uas"].most_common(5)] if log else []
-    f["claim"] = next((c for c in map(ua_claim, uas) if c), None)
+    f["claims"] = claims_of(ua, log)
+    f["failed_lists"] = set(OFFICIAL_LISTS) - set(official)
+    f["dns_failed"] = identity.get("failed", True)
     f["feeds"] = feed_hits(ip, f["asn"], feeds)
     f["country"] = majority_country(f.get("geo") or {}) or (f.get("rdap") or {}).get("country")
     return f
@@ -811,120 +923,148 @@ def collect(ip: str, feeds: dict, official: dict, ua: str | None, log: dict | No
 # ---------- report ----------
 
 MARK = {"ok": "✔", "bad": "✖", "info": "ℹ", "err": "?"}
+SIGNAL_KEYS = {"greynoise", "internetdb", "blocklist_de", "abuseipdb", "sfs", "otx", "dnsbl", "flags"}
+
+
+def safe(text: str) -> str:
+    """Logs, DNS, whois and banners are attacker-controlled: drop what could drive the terminal or fake a line."""
+    return "".join("\ufffd" if unicodedata.category(c)[0] == "C" or c in "\u2028\u2029" else c for c in text)
+
+
+def say(text: str = "") -> None:
+    """print() for anything that may carry outside data; only leading and trailing newlines survive."""
+    body = text.strip("\n")
+    lead, tail = len(text) - len(text.lstrip("\n")), len(text) - len(text.rstrip("\n"))
+    print("\n" * lead + safe(body) + "\n" * (tail if body else 0))
+
+
+def network_label(asn: int | None, names: dict[int, str]) -> str:
+    return f"{org(asn, names)} (AS{asn})" if asn else "сеть неизвестна"
 
 
 def print_report(f: dict, v: dict, sigs: list[dict], details: bool) -> None:
     names = f.get("as_names") or {}
     asn = f["asn"]
-    print(f"{f['ip']} · {org(asn, names)} (AS{asn}), {f['country'] or '?'}\n")
-    print(f"{ICON[v['status']]} ВЕРДИКТ: {v['title']}\n  Уверенность: {v['confidence']}")
+    say(f"{f['ip']} · {network_label(asn, names)}, {f['country'] or '?'}\n")
+    say(f"{ICON[v['status']]} ВЕРДИКТ: {v['title']}")
+    say(f"  Уверенность: {v['confidence']}")
 
-    print("\nПОЧЕМУ")
+    say("\nПОЧЕМУ")
     identity = f.get("ptr") or {}
     for name, _, op in f["verified"]:
-        print(f"  ✔ подтверждён как {name} ({op})")
+        say(f"  ✔ подтверждён как {name} ({op})")
     if identity.get("ptr") and identity["confirmed"]:
-        print(f"  ✔ обратный DNS {identity['ptr']} подтверждён прямой записью")
+        say(f"  ✔ обратный DNS {identity['ptr']} подтверждён прямой записью")
     elif identity.get("ptr"):
-        print(f"  ✖ обратный DNS {identity['ptr']} не подтверждён прямой записью: его мог написать кто угодно")
+        say(f"  ✖ обратный DNS {identity['ptr']} не подтверждён прямой записью: его мог написать кто угодно")
+    elif identity.get("failed", True):
+        say("  ? обратный DNS не ответил: личность проверить не удалось")
     else:
-        print("  ℹ обратной DNS-записи нет: настоящие поисковые роботы её имеют")
-    if f["claim"] and f["claim"] not in {x[2] for x in f["verified"]}:
-        print(f"  ✖ User-Agent называет {f['claim']}, но ни DNS, ни официальный список это не подтверждают")
+        say("  ℹ обратной DNS-записи нет: настоящие поисковые роботы её имеют")
+    if f["claims"] and not f["claims"] & {x[2] for x in f["verified"]}:
+        say(f"  ✖ User-Agent называет {', '.join(sorted(f['claims']))}, но подтверждения этому нет")
     bad = sorted((x for x in sigs if x["status"] == "bad"), key=lambda x: -x["weight"])
     known = f["verified"] or f["scanner"]
     for x in bad:
-        print(f"  {'ℹ' if known else '✖'} {x['src']}: {x['text']}")
+        say(f"  {'ℹ' if known else '✖'} {x['src']}: {x['text']}")
     if bad and known:
-        print("  ℹ Личность подтверждена, а списки на адресах больших сервисов часто ошибаются: им здесь веры меньше")
-    if not bad:
-        print("  ✔ ни один источник репутации не считает адрес опасным")
+        say("  ℹ Личность подтверждена, а списки на адресах больших сервисов часто ошибаются: им здесь веры меньше")
+    failed = [x["src"] for x in sigs if x["status"] == "err"]
+    if not bad and not failed:
+        say("  ✔ ни один источник репутации не считает адрес опасным")
+    if failed:
+        say(f"  ? не ответили источники ({len(failed)}): {', '.join(failed)}. Картина неполная")
 
-    print("\nЧТО ДЕЛАТЬ")
+    say("\nЧТО ДЕЛАТЬ")
     for line in advice(v, f):
-        print(f"  {line}")
+        say(f"  {line}")
 
-    print("\nЧТО ЭТО ЗА АДРЕС")
+    say("\nЧТО ЭТО ЗА АДРЕС")
     bgp, reg, info = f.get("bgp") or {}, f.get("rdap") or {}, f.get("as_info") or {}
     prefix = "нет данных" if "bgp" in f["errors"] else bgp.get("prefix") or "не анонсируется"
-    print(f"  Сеть:      {route_health(bgp) if bgp.get('prefix') else prefix}")
+    say(f"  Сеть:      {network_label(asn, names)}")
+    say(f"  Префикс:   {route_health(bgp) if bgp.get('prefix') else prefix}")
     if reg:
-        print(f"  Владелец:  {', '.join(x for x in (reg.get('org'), reg.get('name'), reg.get('country')) if x)}")
-        print(f"  Жалобы:    {', '.join(reg.get('abuse') or []) or 'не указаны'}")
+        say(f"  Владелец:  {', '.join(x for x in (reg.get('org'), reg.get('name'), reg.get('country')) if x)}")
+        say(f"  Жалобы:    {', '.join(reg.get('abuse') or []) or 'не указаны'}")
     if info.get("type") or info.get("registered"):
-        print(f"  Тип сети:  {info.get('type') or 'не указан'}, AS зарегистрирована {info.get('registered') or '?'}")
+        say(f"  Тип сети:  {info.get('type') or 'не указан'}, AS зарегистрирована {info.get('registered') or '?'}")
     if f.get("zone_owner"):
-        print(f"  Обратная зона: {f['zone_owner']}")
+        say(f"  Обратная зона: {f['zone_owner']}")
     if f.get("geo"):
-        print(f"  Где:       {geo_text(f['geo'])}")
+        say(f"  Где:       {geo_text(f['geo'])}")
     company = (f.get("company") or {}).get("company")
     if company:
-        print(f"  Компания:  {company}")
+        say(f"  Компания:  {company}")
 
-    print("\nDNS")
-    print(f"  PTR: {identity.get('ptr') or 'нет'}")
+    say("\nDNS")
+    say(f"  PTR: {identity.get('ptr') or 'нет'}")
     d = f.get("domain")
     if d:
-        print(f"  Домен {d['domain']}: зарегистрирован {d.get('registered') or '?'}")
+        say(f"  Домен {d['domain']}: зарегистрирован {d.get('registered') or '?'}")
         for rtype in ("A", "MX", "NS", "TXT"):
             if d.get(rtype):
-                print(f"    {rtype}: {', '.join(x[:70] for x in d[rtype][:3])}")
+                say(f"    {rtype}: {', '.join(x[:70] for x in d[rtype][:3])}")
     pdns = f.get("pdns") or []
     if pdns:
         names_seen = ", ".join(f"{r['name']} ({r['last']})" for r in pdns[:6])
-        print(f"  Домены, смотревшие на адрес (passive DNS): {names_seen}")
+        say(f"  Домены, смотревшие на адрес (passive DNS): {names_seen}")
     hosted = f.get("reverse_ip") or []
     if hosted:
-        print(f"  Сайты на адресе сейчас: {len(hosted)}, например {', '.join(hosted[:5])}")
+        say(f"  Сайты на адресе сейчас: {len(hosted)}, например {', '.join(hosted[:5])}")
 
-    print("\nОТКРЫТЫЕ ПОРТЫ")
+    say("\nОТКРЫТЫЕ ПОРТЫ")
     db = f.get("internetdb") or {}
     if db.get("ports"):
-        print(f"  По данным Shodan (адрес не трогали): {', '.join(map(str, db['ports']))}")
+        say(f"  По данным Shodan (адрес не трогали): {', '.join(map(str, db['ports']))}")
         if db.get("cpes"):
-            print(f"  Программы: {', '.join(c.split(':', 2)[-1] for c in db['cpes'][:6])}")
+            say(f"  Программы: {', '.join(c.split(':', 2)[-1] for c in db['cpes'][:6])}")
         if db.get("vulns"):
-            print(f"  Уязвимости: {', '.join(db['vulns'][:8])}")
+            say(f"  Уязвимости: {', '.join(db['vulns'][:8])}")
     else:
-        print("  Shodan не видит открытых портов (адрес не трогали)")
+        say("  Shodan не видит открытых портов (адрес не трогали)")
     if "scan" in f:
         opened = ", ".join(str(p["port"]) for p in f["scan"]) or "нет"
-        print(f"  Активный скан ({len(SCAN_PORTS)} портов), открыты: {opened}")
+        say(f"  Активный скан ({len(SCAN_PORTS)} портов), открыты: {opened}")
         for p in f["scan"]:
             extra = p.get("banner") or ", ".join(p.get("tls") or [])
             if extra:
-                print(f"    {p['port']}: {extra}")
+                say(f"    {p['port']}: {extra}")
     else:
-        print("  Проверить самому: --scan (адрес увидит ваше подключение)")
+        say("  Проверить самому: --scan (адрес увидит ваше подключение)")
 
     if f.get("log"):
         print_log(f["log"])
+    elif f.get("log_note"):
+        say("\nПОВЕДЕНИЕ В ЛОГАХ")
+        say(f"  {f['log_note']}")
 
-    print("\nВСЕ ПРОВЕРКИ РЕПУТАЦИИ")
+    say("\nВСЕ ПРОВЕРКИ РЕПУТАЦИИ")
     for x in sigs:
-        print(f"  {MARK[x['status']]} {x['src']}: {x['text']}")
-    errors = {k: e for k, e in f["errors"].items() if k not in {x["src"] for x in sigs}}
-    if details and errors:
-        print("\nНЕ УДАЛОСЬ ПОЛУЧИТЬ")
+        say(f"  {MARK[x['status']]} {x['src']}: {x['text']}")
+    errors = {k: e for k, e in f["errors"].items() if k not in SIGNAL_KEYS and k.split()[-1] not in FEED_NAMES}
+    if errors:
+        say(f"\nНе удалось получить: {', '.join(errors)}" + ("" if details else " (подробности: -v)"))
+    if details:
         for k, e in errors.items():
-            print(f"  {k}: {e[:100]}")
+            say(f"  {k}: {e[:100]}")
 
 
 def print_log(log: dict) -> None:
-    print("\nПОВЕДЕНИЕ В ЛОГАХ")
-    print(f"  Запросов: {log['requests']}, с {log['first']} по {log['last']}")
+    say("\nПОВЕДЕНИЕ В ЛОГАХ")
+    say(f"  Запросов: {log['requests']}, с {log['first']} по {log['last']}")
     robots = "запрашивал" if log["robots"] else "не запрашивал"
-    print(f"  Пик: {max(log['minutes'].values(), default=0)} в минуту, robots.txt {robots}")
+    say(f"  Пик: {max(log['minutes'].values(), default=0)} в минуту, robots.txt {robots}")
     codes = ", ".join(f"{k}xx: {n}" for k, n in sorted(log["statuses"].items()))
-    print(f"  Ответы: {codes}")
+    say(f"  Ответы: {codes}")
     for ua, n in log["uas"].most_common(3):
-        print(f"  User-Agent ({n}): {ua[:90] or 'пустой'}")
+        say(f"  User-Agent ({n}): {ua[:90] or 'пустой'}")
     for path, n in log["paths"].most_common(5):
-        print(f"  {n:>6}  {path[:80]}")
+        say(f"  {n:>6}  {path[:80]}")
     if log["attack_paths"]:
-        print("  Атакующие запросы:")
+        say("  Атакующие запросы:")
         for path, n in log["attack_paths"].most_common(8):
-            print(f"  {n:>6}  {path[:80]}")
+            say(f"  {n:>6}  {path[:80]}")
 
 
 def plain(value: object) -> object:
@@ -934,8 +1074,8 @@ def plain(value: object) -> object:
     return str(value)
 
 
-def analyse(ip: str, feeds: dict, official: dict, ua: str | None, log: dict | None, active: bool) -> tuple:
-    f = collect(ip, feeds, official, ua, log, active)
+def analyse(ip: str, lists: tuple, ua: str | None, log: dict | None, active: bool) -> tuple:
+    f = collect(ip, lists, ua, log, active)
     sigs = signals(f)
     return f, judge(f, sigs), sigs
 
@@ -953,47 +1093,63 @@ def main() -> int:
     ap.add_argument("--scan", action="store_true", help="самому проверить порты: подключается к адресу с вашего IP")
     ap.add_argument("-v", "--details", action="store_true", help="показать источники, которые не ответили")
     ap.add_argument("--json", action="store_true", help="вывести все данные в JSON")
+    ap.error = lambda message: ap.exit(EXIT_ERROR, f"ошибка: {message}\n")  # exit 2 means "malicious" here
     a = ap.parse_args()
     if not a.ip and not a.log:
         ap.error("укажите IP-адрес или --log")
+    if a.ua and not a.ip:
+        ap.error("--ua относится к одному адресу, укажите его")
+    if a.top < 1:
+        ap.error("--top должен быть больше нуля")
 
-    stats, skipped = read_logs(a.log) if a.log else ({}, 0)
+    try:
+        stats, skipped = read_logs(a.log) if a.log else ({}, 0)
+    except (OSError, EOFError) as e:
+        ap.error(f"не удалось прочитать лог: {e}")
     if a.ip:
-        ips = [a.ip]
+        ip = clean_ip(a.ip)
+        if not ip:
+            ap.error(f"{a.ip} не похож на IP-адрес")
+        if not ipaddress.ip_address(ip).is_global:
+            ap.error(f"{ip} не публичный адрес: внешние источники о нём ничего не знают")
+        ips = [ip]
     else:
         talkers = sorted(stats, key=lambda ip: -stats[ip]["requests"])
         ips = [ip for ip in talkers if ipaddress.ip_address(ip).is_global][: a.top]
-    for ip in ips:
-        ipaddress.ip_address(ip)  # fail early on a typo
-        if not ipaddress.ip_address(ip).is_global:
-            ap.error(f"{ip} не публичный адрес: внешние источники о нём ничего не знают")
+        if not ips:
+            ap.error(f"в логах нет публичных адресов (не разобрано строк: {skipped})")
 
     if not a.json:
-        print(f"Проверяю {len(ips)} адр., это займёт до минуты...", file=sys.stderr)
-    feeds, official, list_errors = load_lists()
+        print(f"Проверяю адресов: {len(ips)}, это займёт до минуты...", file=sys.stderr)
+    lists = load_lists()
     results = []
     for ip in ips:
-        f, v, sigs = analyse(ip, feeds, official, a.ua, stats.get(ip), a.scan)
-        f["errors"] |= list_errors
+        f, v, sigs = analyse(ip, lists, a.ua, stats.get(ip), a.scan)
+        if a.log and ip not in stats:
+            f["log_note"] = f"В логах адрес не найден. Не разобрано строк: {skipped}"
         results.append((f, v, sigs))
 
     if a.json:
         out = [{"facts": f, "verdict": v, "signals": sigs, "advice": advice(v, f)} for f, v, sigs in results]
-        json.dump(out, sys.stdout, ensure_ascii=False, indent=1, default=plain)
+        json.dump(out, sys.stdout, indent=1, default=plain)  # ASCII: outside data cannot reach a terminal raw
         print()
     elif a.ip:
         f, v, sigs = results[0]
         print_report(f, v, sigs, a.details)
     else:
-        print(f"Самые активные адреса в логах (не разобрано строк: {skipped}):\n")
+        say(f"Самые активные адреса в логах (не разобрано строк: {skipped}):\n")
         for f, v, _ in results:
-            print(f"{ICON[v['status']]} {f['ip']:<16} {stats[f['ip']]['requests']:>7} запр.  {v['title']}")
+            say(f"{ICON[v['status']]} {f['ip']:<16} {stats[f['ip']]['requests']:>7} запр.  {v['title']}")
         for f, v, sigs in results:
-            print("\n" + "=" * 70 + "\n")
+            say("\n" + "=" * 70 + "\n")
             print_report(f, v, sigs, a.details)
     keys = {v["key"] for _, v, _ in results}
-    return 2 if keys & {"fake", "malicious"} else 1 if "suspicious" in keys else 0
+    return 2 if keys & {"fake", "malicious"} else 1 if keys & {"suspicious", "unverified"} else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc()  # a crash must not read as "suspicious" to a script
+        sys.exit(EXIT_ERROR)
